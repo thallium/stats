@@ -11,6 +11,42 @@
 
 import Cocoa
 
+private struct SpeedWindow {
+    let seconds: Int
+    private var start: TimeInterval?
+    private var last: TimeInterval?
+    private var received: Int64 = 0
+    private var sent: Int64 = 0
+
+    init(seconds: Int) {
+        self.seconds = seconds
+    }
+
+    mutating func sample(input: Int64, output: Int64, at now: TimeInterval) -> (Int64, Int64)? {
+        guard seconds > 1 else { return (input, output) }
+        // Show the first reading immediately and discard partial windows after a pause.
+        defer { last = now }
+        guard let start, let last, now - last < 3 else {
+            self.start = now
+            received = 0
+            sent = 0
+            return (input, output)
+        }
+
+        received += input
+        sent += output
+        let elapsed = now - start
+        // Allow minor jitter in the one-second network timer.
+        guard elapsed >= Double(seconds) - 0.1 else { return nil }
+        self.start = now
+        defer {
+            received = 0
+            sent = 0
+        }
+        return (Int64((Double(received) / elapsed).rounded()), Int64((Double(sent) / elapsed).rounded()))
+    }
+}
+
 public class SpeedWidget: WidgetWrapper {
     private var icon: String = "dots"
     private var valueState: Bool = true
@@ -29,6 +65,9 @@ public class SpeedWidget: WidgetWrapper {
     private var symbols: (input: String, output: String) = ("I", "O")
     private var words: (input: String, output: String) = ("Input", "Output")
     
+    private var speedWindow = SpeedWindow(seconds: 1)
+    private var intervalKey: String { "\(self.title)_\(self.type.rawValue)_updateInterval" }
+
     private var _inputValue: Int64 = 0
     private var _outputValue: Int64 = 0
     private var inputValue: Int64 {
@@ -112,6 +151,10 @@ public class SpeedWidget: WidgetWrapper {
         self.canDrawConcurrently = true
         
         if !preview {
+            if self.title == ModuleType.network.stringValue {
+                let seconds = Store.shared.int(key: self.intervalKey, defaultValue: 1)
+                self.speedWindow = SpeedWindow(seconds: seconds)
+            }
             self.valueState = Store.shared.bool(key: "\(self.title)_\(self.type.rawValue)_value", defaultValue: self.valueState)
             self.icon = Store.shared.string(key: "\(self.title)_\(self.type.rawValue)_icon", defaultValue: self.icon)
             self.unitsState = Store.shared.bool(key: "\(self.title)_\(self.type.rawValue)_units", defaultValue: self.unitsState)
@@ -494,6 +537,17 @@ public class SpeedWidget: WidgetWrapper {
     public override func settings() -> NSView {
         let view = SettingsContainerView()
         
+        if self.title == ModuleType.network.stringValue {
+            let seconds = self.queue.sync { self.speedWindow.seconds }
+            view.addArrangedSubview(PreferencesSection([
+                PreferencesRow(localizedString("Update interval"), component: self.selectView(
+                    action: #selector(self.changeSpeedInterval),
+                    items: ReaderUpdateIntervals,
+                    selected: "\(seconds)"
+                ))
+            ]))
+        }
+
         let valueAlignment = self.selectView(
             action: #selector(self.toggleValueAlignment),
             items: Alignments,
@@ -668,10 +722,19 @@ public class SpeedWidget: WidgetWrapper {
         self.display()
     }
     
+    @objc private func changeSpeedInterval(_ sender: NSMenuItem) {
+        guard let key = sender.representedObject as? String, let seconds = Int(key) else { return }
+        self.queue.sync { self.speedWindow = SpeedWindow(seconds: seconds) }
+        Store.shared.set(key: self.intervalKey, value: seconds)
+    }
+
     public func setValue(input: Int64, output: Int64) {
         let input = abs(input)
         let output = abs(output)
         let updated = self.queue.sync { () -> Bool in
+            guard let (input, output) = self.speedWindow.sample(
+                input: input, output: output, at: ProcessInfo.processInfo.systemUptime
+            ) else { return false }
             var updated = false
             if self._inputValue != input {
                 self._inputValue = input
